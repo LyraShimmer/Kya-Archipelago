@@ -50,6 +50,10 @@ class APLink:
     def check(self, location_id: int):
         self.outgoing.put({"cmd": "LocationChecks", "locations": [int(location_id)]})
 
+    def send(self, packet: dict):
+        """Queue an arbitrary AP command (sent once the slot is connected)."""
+        self.outgoing.put(packet)
+
     def goal(self):
         """Tell the Archipelago server that the game goal was reached."""
         self.outgoing.put({"cmd": "StatusUpdate", "status": 30})
@@ -212,6 +216,8 @@ class APLink:
                             self._item_index = 0  # Connected is not ReceivedItems; replay server stream from index 0
                             self._known_checked = {int(x) for x in packet.get("checked_locations", [])}
                             self.events.put(("joined", packet))
+                        elif cmd == "DataPackage":
+                            self.events.put(("datapackage", packet))
                         elif cmd == "RoomUpdate":
                             if "checked_locations" in packet:
                                 self._known_checked.update(int(x) for x in packet.get("checked_locations", []))
