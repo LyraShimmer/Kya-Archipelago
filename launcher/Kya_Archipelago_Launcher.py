@@ -31,6 +31,7 @@ from kya_pine_raw import PineClient, PineError
 from kya_data_loader import load_game_data
 from kya_memory_bootstrap import ensure_memory_core, stop_owned_memory_core
 from kya_ap_link import APLink
+from kya_ap_names import ApNameResolver
 from kya_tls import connect_tls
 from kya_shop_native import NativeShopResolver, NativeSoldStateObserver
 from kya_shop_audit import export_native_shop_audit
@@ -1407,6 +1408,13 @@ class KyaLauncher(tk.Tk):
         # Delayed vanilla-Rune rollback; never race physical pickup/check ACK.
         self._ap_rune_rollback_due: dict[str, float] = {}
         self._ap_items = {int(v): k for k, v in self._ap_data["ITEM_NAME_TO_ID"].items()}
+        # Multi-game name resolution for overlay/feed text (other games' IDs come
+        # from the server DataPackage; Kya's bundled tables seed it).
+        self._ap_names = ApNameResolver(
+            kya_item_ids=self._ap_data.get("ITEM_NAME_TO_ID"),
+            kya_location_ids=self._ap_data.get("LOCATION_NAME_TO_ID"),
+        )
+        self._ap_names.kya_location_display = self._ap_public_location_name
         self._ap_item_counts: dict[int, int] = {}
         self._ap_life_gauge_key = ""
         self._ap_life_gauge_progress: dict = {}
@@ -4172,22 +4180,20 @@ class KyaLauncher(tk.Tk):
             location_id = None
 
         # Incoming items are rendered only from ReceivedItems in _apply_ap_item.
-        # PrintJSON is retained for outgoing trades only.
+        # PrintJSON is retained for outgoing trades only (including trades
+        # between two other players, which show up in the room feed).
         if kind == "incoming":
             return
         resolved = text
-        if item_id is not None:
-            item_name = self._ap_items.get(item_id, f"Item {item_id}")
-            id_to_location = {int(v): k for k, v in self._ap_data.get("LOCATION_NAME_TO_ID", {}).items()}
-            location_name = id_to_location.get(location_id, f"Location {location_id}" if location_id is not None else "Unknown location")
-            location_name = self._ap_public_location_name(location_name)
-            slot_name = self.name_var.get().strip() or "Kya"
-            if kind == "incoming":
-                resolved = f"{slot_name} found their {item_name} ({location_name})"
-            elif kind == "outgoing":
-                resolved = f"{slot_name} sent {item_name} ({location_name})"
-            else:
-                resolved = f"{item_name} ({location_name})"
+        try:
+            formatted = self._ap_names.format_overlay(packet)
+        except Exception:
+            formatted = None
+        if formatted:
+            resolved = formatted
+        elif item_id is not None:
+            # Last resort: resolver unavailable; never claim the local slot sent it.
+            resolved = f"Unknown item ({item_id}) sent ({location_id if location_id is not None else '?'})"
         self._overlay_notify_threadsafe(resolved, kind, 7.0)
 
     def _overlay_ensure_window(self) -> None:
@@ -6101,6 +6107,17 @@ class KyaLauncher(tk.Tk):
                     self._ap_rune_rollback_due.clear()  # new server authority; restart grace window
                     self._ap_checked = set(int(x) for x in payload.get("checked_locations", []))
                     try:
+                        self._ap_names = ApNameResolver(
+                            kya_item_ids=d.get("ITEM_NAME_TO_ID"),
+                            kya_location_ids=d.get("LOCATION_NAME_TO_ID"),
+                        )
+                        self._ap_names.kya_location_display = self._ap_public_location_name
+                        dp_request = self._ap_names.on_connected(payload)
+                        if dp_request is not None and self._ap_link is not None:
+                            self._ap_link.send(dp_request)
+                    except Exception as exc:
+                        self._log_threadsafe(f"AP name resolver setup failed ({type(exc).__name__}: {exc}); overlay will show raw IDs for other games.", "warn")
+                    try:
                         self._ap_slot_id = int(payload.get("slot")) if payload.get("slot") is not None else None
                     except (TypeError, ValueError):
                         self._ap_slot_id = None
@@ -6322,7 +6339,17 @@ class KyaLauncher(tk.Tk):
                         # ReceivedItems packets are the authoritative ordered stream.
                         # Do not also replay any non-standard Connected payload here;
                         # doing so would double-count progressive items.
+                elif kind == "datapackage":
+                    try:
+                        self._ap_names.on_data_package(payload)
+                    except Exception as exc:
+                        self._log_threadsafe(f"AP DataPackage parse failed ({type(exc).__name__}: {exc}).", "warn")
                 elif kind == "room_update":
+                    if isinstance(payload, dict):
+                        try:
+                            self._ap_names.on_room_update(payload)
+                        except Exception:
+                            pass
                     if isinstance(payload, dict) and "checked_locations" in payload:
                         updated = set(int(x) for x in payload.get("checked_locations", []))
                         newly_acked = updated - self._ap_checked
@@ -6356,6 +6383,10 @@ class KyaLauncher(tk.Tk):
                             value = int(match.group(0))
                             return self._ap_items.get(value, by_location_id.get(value, match.group(0)))
                         text = re.sub(r"\b\d{8}\b", display_id, text)
+                        try:
+                            text = self._ap_names.render_parts(payload, fallback=text)
+                        except Exception:
+                            pass
                         self._log_threadsafe(text, "info")
                         self._handle_ap_printjson_overlay(payload, text)
                 elif kind == "text":
@@ -8832,7 +8863,18 @@ class KyaLauncher(tk.Tk):
             loc_name = {int(v): k for k, v in d.get("LOCATION_NAME_TO_ID", {}).items()}.get(source_location, f"Location {source_location}")
             loc_display = self._ap_public_location_name(loc_name)
             player_name = self.name_var.get().strip() or "Kya"
-            self._overlay_notify_threadsafe(f"{player_name} found their {name}\n{loc_display}", "incoming")
+            sender_slot = item.get("player") if isinstance(item, dict) else None
+            try:
+                sender_slot = int(sender_slot) if sender_slot is not None else None
+            except (TypeError, ValueError):
+                sender_slot = None
+            if sender_slot is not None and self._ap_slot_id is not None and sender_slot != int(self._ap_slot_id):
+                # Another player's world: resolve names in THEIR game.
+                sender_name = self._ap_names.player_name(sender_slot)
+                other_loc = self._ap_names.location_name(source_location, sender_slot)
+                self._overlay_notify_threadsafe(f"{sender_name} sent {name} to {player_name}\n({other_loc})", "incoming")
+            else:
+                self._overlay_notify_threadsafe(f"{player_name} found their {name}\n{loc_display}", "incoming")
             self._ap_overlay_recent_incoming[(item_id, source_location)] = time.monotonic()
         money_values = d.get("ITEM_MONEY_VALUES", {})
         hp_restores = d.get("ITEM_HP_RESTORE_AMOUNTS", {})
